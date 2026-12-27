@@ -1,0 +1,12 @@
+tasks:
+  image_detection:
+    description: "Detect objects from a camera stream"
+    default_model: "yolov8n"
+    default_framework: "pytorch"
+    default_deploy: "fastapi"
+
+  ocr:
+    description: "Recognize text from images or camera"
+    default_model: "paddleocr"
+    default_framework: "paddlepaddle"
+    default_deploy: "fastapi"

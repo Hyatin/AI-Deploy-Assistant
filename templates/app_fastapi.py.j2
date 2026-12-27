@@ -1,0 +1,346 @@
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from typing import Dict, Any, List, Optional
+from pathlib import Path
+import uuid
+import time
+from fastapi.responses import FileResponse
+from PIL import Image
+import io
+from fastapi.responses import Response
+import json
+
+
+app = FastAPI(
+    title="AI Deploy Assistant Demo",
+    description="Auto-generated FastAPI app for task: {{ task_id }}, model: {{ model }}",
+    version="0.1.0",
+)
+
+TASK_ID = "{{ task_id }}"
+MODEL_NAME = "{{ model }}"
+
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+OUTPUT_DIR = Path("outputs")
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+RESULTS_DIR = Path("results")
+RESULTS_DIR.mkdir(exist_ok=True)
+
+# Lazy-loaded model cache
+_yolo_model = None
+
+
+def _get_yolo_model():
+    """
+    Load YOLO model once and cache it.
+    For demo: use ultralytics built-in weights name like 'yolov8n'.
+    """
+    global _yolo_model
+    if _yolo_model is None:
+        try:
+            from ultralytics import YOLO
+        except Exception as e:
+            raise RuntimeError(
+                "ultralytics is not installed. Ensure requirements.txt includes ultralytics/torch."
+            ) from e
+
+        # MODEL_NAME expected like 'yolov8n' (ultralytics will resolve weights)
+        _yolo_model = YOLO(MODEL_NAME)
+    return _yolo_model
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "task": TASK_ID, "model": MODEL_NAME}
+
+
+@app.get("/outputs")
+def list_outputs(limit: int = 50):
+    """
+    List generated artifact files under OUTPUT_DIR.
+    """
+    if limit < 1:
+        limit = 1
+    if limit > 200:
+        limit = 200
+
+    files = []
+    for p in sorted(OUTPUT_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not p.is_file():
+            continue
+        # 只列出常见图片/产物，避免把奇怪文件也暴露出去
+        if p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            continue
+
+        files.append(
+            {
+                "name": p.name,
+                "url": f"/outputs/{p.name}",
+                "bytes": p.stat().st_size,
+            }
+        )
+        if len(files) >= limit:
+            break
+
+    return {
+        "count": len(files),
+        "items": files,
+    }
+
+
+@app.get("/outputs/{filename}")
+def get_output(filename: str):
+    """
+    Download/view an artifact file under OUTPUT_DIR.
+    """
+    # 防路径穿越：只允许纯文件名
+    if Path(filename).name != filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    file_path = OUTPUT_DIR / filename
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    return FileResponse(path=str(file_path))
+
+
+@app.get("/results")
+def list_results(limit: int = 50):
+    """
+    List persisted inference result JSON files under RESULTS_DIR.
+    """
+    if limit < 1:
+        limit = 1
+    if limit > 200:
+        limit = 200
+
+    items = []
+    for p in sorted(RESULTS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not p.is_file():
+            continue
+        if p.suffix.lower() != ".json":
+            continue
+
+        request_id = p.stem
+        items.append(
+            {
+                "request_id": request_id,
+                "filename": p.name,
+                "url": f"/results/{p.name}",
+                "bytes": p.stat().st_size,
+            }
+        )
+        if len(items) >= limit:
+            break
+
+    return {"count": len(items), "items": items}
+
+
+@app.post("/predict")
+async def predict(
+    file: UploadFile = File(...),
+    conf: float = 0.25,
+    iou: float = 0.45,
+    save_annotated: bool = False,
+) -> Dict[str, Any]:
+    """
+    Upload an image and get prediction results.
+    - For image_detection: runs real YOLO inference (CPU by default).
+    - For other tasks: returns a clear message (extend later).
+    """
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file provided")
+
+    content_type = (file.content_type or "").lower()
+    if not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail=f"Unsupported content-type: {file.content_type}")
+
+    # Save uploaded file
+    suffix = Path(file.filename).suffix or ".bin"
+    out_name = f"{uuid.uuid4().hex}{suffix}"
+    img_path = UPLOAD_DIR / out_name
+
+    data = await file.read()
+    img_path.write_bytes(data)
+
+    # Non image_detection tasks: keep minimal placeholder for now
+    if TASK_ID != "image_detection":
+        return {
+            "task": TASK_ID,
+            "model": MODEL_NAME,
+            "input": {
+                "filename": file.filename,
+                "saved_as": str(img_path),
+                "bytes": len(data),
+                "content_type": file.content_type,
+            },
+            "outputs": {},
+            "note": "This task is not implemented with real inference yet.",
+        }
+
+    # Real YOLO inference
+    t0 = time.perf_counter()
+    try:
+        model = _get_yolo_model()
+        results = model(str(img_path), conf=conf, iou=iou, verbose=False)
+        r0 = results[0]
+
+        detections: List[Dict[str, Any]] = []
+        # r0.boxes: xyxy, conf, cls
+        if r0.boxes is not None and len(r0.boxes) > 0:
+            boxes = r0.boxes.xyxy.tolist()
+            confs = r0.boxes.conf.tolist()
+            clss = r0.boxes.cls.tolist()
+
+            # class name map
+            names = getattr(model, "names", None) or {}
+            for xyxy, c, cls_id in zip(boxes, confs, clss):
+                cls_int = int(cls_id)
+                label = names.get(cls_int, str(cls_int))
+                detections.append(
+                    {
+                        "label": label,
+                        "class_id": cls_int,
+                        "confidence": float(c),
+                        "box_xyxy": [float(x) for x in xyxy],
+                    }
+                )
+
+        annotated_path: Optional[str] = None
+        if save_annotated:
+            # Save annotated image to outputs/
+            annotated = r0.plot()  # returns numpy array (BGR)
+            out_img = OUTPUT_DIR / f"{img_path.stem}_annotated.jpg"
+            try:
+                import cv2
+                cv2.imwrite(str(out_img), annotated)
+                annotated_path = str(out_img)
+            except Exception:
+                # If opencv missing or write fails, ignore
+                annotated_path = None
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        request_id = img_path.stem
+
+        # artifacts: expose a URL instead of local path
+        artifact_url = None
+        if annotated_path:
+            artifact_name = Path(annotated_path).name
+            artifact_url = f"/outputs/{artifact_name}"
+
+        response_payload = {
+            "schema_version": "1.0",
+            "request_id": request_id,
+            "task": TASK_ID,
+            "model": MODEL_NAME,
+            "input": {
+                "filename": file.filename,
+                "saved_as": str(img_path),
+                "bytes": len(data),
+                "content_type": file.content_type,
+            },
+            "params": {"conf": conf, "iou": iou, "save_annotated": save_annotated},
+            "model_meta": {"provider": "ultralytics", "family": "yolo"},
+            "runtime_meta": {"service": "fastapi"},
+            "metrics": {"latency_ms": round(latency_ms, 2), "num_detections": len(detections)},
+            "outputs": {"detections": detections},
+            "artifacts": {"annotated_image_url": artifact_url},
+        }
+
+        # Persist result JSON (must be BEFORE return)
+        request_id = img_path.stem
+        result_path = RESULTS_DIR / f"{request_id}.json"
+        result_path.write_text(
+            json.dumps(response_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        return response_payload
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Inference failed: {e}")
+
+
+@app.post("/predict/image", response_class=FileResponse)
+async def predict_image(
+    file: UploadFile = File(...),
+    conf: float = 0.25,
+    iou: float = 0.45,
+):
+    """
+    Upload an image and directly return the annotated image.
+    Best for human/demo usage.
+    """
+    # 复用 predict 里的保存逻辑
+    suffix = Path(file.filename).suffix or ".jpg"
+    out_name = f"{uuid.uuid4().hex}{suffix}"
+    img_path = UPLOAD_DIR / out_name
+    data = await file.read()
+    img_path.write_bytes(data)
+
+    if TASK_ID != "image_detection":
+        raise HTTPException(status_code=400, detail="Image output only supported for image_detection")
+
+    model = _get_yolo_model()
+    results = model(str(img_path), conf=conf, iou=iou, verbose=False)
+    r0 = results[0]
+
+    annotated = r0.plot()
+    out_img = OUTPUT_DIR / f"{img_path.stem}_annotated.jpg"
+
+    try:
+        import cv2
+        cv2.imwrite(str(out_img), annotated)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save annotated image: {e}")
+
+    return FileResponse(
+        path=str(out_img),
+        media_type="image/jpeg",
+        filename=out_img.name,
+    )
+
+
+@app.post("/predict/preview")
+async def predict_preview(
+    file: UploadFile = File(...),
+    conf: float = 0.25,
+    iou: float = 0.45,
+):
+    """
+    Upload an image and return the annotated image bytes for inline preview in Swagger UI.
+    """
+    suffix = Path(file.filename).suffix or ".jpg"
+    out_name = f"{uuid.uuid4().hex}{suffix}"
+    img_path = UPLOAD_DIR / out_name
+    data = await file.read()
+    img_path.write_bytes(data)
+
+    if TASK_ID != "image_detection":
+        raise HTTPException(status_code=400, detail="Preview only supported for image_detection")
+
+    model = _get_yolo_model()
+    results = model(str(img_path), conf=conf, iou=iou, verbose=False)
+    r0 = results[0]
+
+    annotated = r0.plot()  # numpy array (BGR)
+
+    # annotated is a numpy array from r0.plot() (usually BGR)
+    try:
+        # Convert BGR -> RGB (without cv2)
+        rgb = annotated[:, :, ::-1]
+        img = Image.fromarray(rgb)
+
+        bio = io.BytesIO()
+        img.save(bio, format="JPEG", quality=90)
+        jpg_bytes = bio.getvalue()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to encode annotated image: {e}")
+
+    return Response(content=jpg_bytes, media_type="image/jpeg")
+
+
+

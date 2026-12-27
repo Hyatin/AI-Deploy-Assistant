@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -e
+# 只要有错立刻停
+
+echo "=== AI Deploy Assistant: Deployment Script ==="
+
+# 1. 检查 Python 是否存在
+if ! command -v python &> /dev/null; then
+    echo "[ERROR] Python is not installed or not in PATH"
+    exit 1
+fi
+
+# 2. 创建运行时虚拟环境
+if [ ! -d ".venv" ]; then
+    echo "[INFO] Creating runtime virtual environment..."
+    python -m venv .venv
+else
+    echo "[INFO] Runtime virtual environment already exists"
+fi
+
+# 3. 激活虚拟环境
+echo "[INFO] Activating virtual environment..."
+source .venv/bin/activate
+
+# 4. 升级 pip
+pip install --upgrade pip
+
+# 5. 安装依赖
+echo "[INFO] Installing dependencies..."
+pip install -r requirements.txt
+
+# 6. 启动服务
+echo "[INFO] Starting FastAPI service..."
+echo "[INFO] Access http://127.0.0.1:8000/health"
+uvicorn app:app --host 0.0.0.0 --port 8000

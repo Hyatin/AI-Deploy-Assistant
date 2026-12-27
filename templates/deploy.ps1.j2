@@ -1,0 +1,53 @@
+Write-Host "=== AI Deploy Assistant: Windows Deployment Script ==="
+
+# 1) Ensure Python exists
+$python = Get-Command python -ErrorAction SilentlyContinue
+if (-not $python) {
+    Write-Host "[ERROR] Python not found. Install Python 3.12+ and ensure it is in PATH." -ForegroundColor Red
+    exit 1
+}
+
+# 2) Create venv if missing
+if (-not (Test-Path ".\.venv")) {
+    Write-Host "[INFO] Creating virtual environment..."
+    python -m venv .venv
+} else {
+    Write-Host "[INFO] Virtual environment already exists."
+}
+
+# 3) Activate venv
+Write-Host "[INFO] Activating virtual environment..."
+try {
+    . .\.venv\Scripts\Activate.ps1
+} catch {
+    Write-Host "[ERROR] Failed to activate venv. If PowerShell blocks scripts, run:" -ForegroundColor Red
+    Write-Host "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned" -ForegroundColor Yellow
+    exit 1
+}
+
+# 4) Install dependencies
+Write-Host "[INFO] Upgrading pip..."
+python -m pip install --upgrade pip
+
+Write-Host "[INFO] Installing requirements..."
+pip install -r requirements.txt
+
+# 5) Port check
+$port = 8000
+$inUse = Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue
+if ($inUse) {
+    Write-Host "[ERROR] Port $port is already in use. Stop the other service or change the port." -ForegroundColor Red
+    Write-Host "[INFO] If you started uvicorn in another terminal, stop it via Ctrl + C." -ForegroundColor Yellow
+    exit 1
+}
+
+# 6) Run service
+Write-Host "[INFO] Starting FastAPI service..."
+Write-Host "[INFO] Health: http://127.0.0.1:8000/health"
+Write-Host "[INFO] Docs:   http://127.0.0.1:8000/docs"
+Write-Host "[INFO] Stop:   Ctrl + C"
+
+# Best-effort: open docs
+Start-Process "http://127.0.0.1:8000/docs" | Out-Null
+
+uvicorn app:app --host 0.0.0.0 --port 8000
